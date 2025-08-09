@@ -1,0 +1,501 @@
+---
+title: "final"
+author: "wenlin"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(ggplot2)
+library(caret)
+library(cluster)
+library(randomForest)
+library(xgboost)
+library(e1071)  # For F1 score
+library(dplyr)
+library(tidyr)
+library(yardstick)
+set.seed(123)
+```
+
+```{r dadaset}
+#open the raw data
+data<-readRDS("train.rds")
+finaltest<-readRDS("test.rds")
+```
+
+```{r explore data structure}
+library(ggplot2)
+ggplot(data,aes(x=CellType))+
+  geom_bar(fill="skyblue")+
+  theme(axis.text.x=element_text(angle=45,hjust=1))
+ggplot(data,aes(x=SampleID))+
+  geom_bar(fill="skyblue")+
+  theme(axis.text.x=element_text(angle=45,hjust=1))
+
+hist(data$SampleID,main="sampleID in training data")
+hist(finaltest$SampleID,main="sampleID in testing data")
+hist(data$CellType,main="Cell type in training data")
+
+colratio0<-colMeans(data[,3:10002]==0)
+rowratio0<-rowMeans(data[,3:10002]==0)
+
+#filter good genes 0 ratio<95%
+goodcell<-colratio0<0.95
+filtered<-data[,c(1,2,which(goodcell)+2)]
+filtest<-finaltest[,c(which(goodcell)+1)]
+
+plot(filtered[,sample(3:1899,50)])
+```
+
+```{r PCA explore}
+# conduct PCA
+pca_result <- prcomp(filtered[,3:1899], center = TRUE, scale. = TRUE)
+# calculate the variance explained ratio
+explained_var <- pca_result$sdev^2 / sum(pca_result$sdev^2)
+
+# method (a) scree plot
+library(ggplot2)
+ggplot(data.frame(PC = 1:length(explained_var), Variance = cumsum(explained_var)), 
+       aes(x = PC, y = Variance)) +
+  geom_line() + geom_point() +
+  labs(title = "Scree Plot", x = "PC", y = "Cumulative Explained Variance Ratio.") +
+  theme_minimal()
+#method (b) find the PC that explains > 80% variance
+which(cumsum(explained_var) >= 0.80)[1]  
+
+boxplot(pca_result$x[,sample(1:1000,50)])
+
+```
+
+
+```{r try with 5000 points}
+#use the first 5000 samples and apply different method to check the performance
+#random forest with original data
+colnames(filtered)<-gsub("-","_",colnames(filtered))
+rf_model <- randomForest(CellType~ ., data = filtered[1:5000,2:1899])
+sum(rf_model$predicted==filtered$CellType[1:5000])/5000
+predclass<-predict(rf_model,newdata=data.frame(x_train=x_test),type="response") 
+
+#random forest with PCA data
+rf_pca <- randomForest(y~ ., data = data.frame(
+  y=as.factor(filtered$CellType[1:5000]),
+  as.data.frame(pca_result$x[1:5000,1:1000])
+  )
+  )
+
+#random forest with log(x+1) data
+rf_log <- randomForest(y~ ., data = data.frame(
+  y=as.factor(filtered$CellType[1:5000]),
+  as.data.frame(log(filtered[1:5000,3:1899]+1))
+  )
+  )
+any(log(filtered[1:5000,3:1899]))
+```
+
+
+
+#####by Wenlin ---- XGboost
+```{r XGboost--parameter for x}
+#explore turning parameters setting for original data
+#1.prepare the data
+features <- as.matrix(filtered[, !(colnames(filtered) %in% c("SampleID", "CellType"))])  # move the response and the sampleID
+labels <- as.integer(filtered$CellType)-1  # XGBoost requir class from 0
+
+# train data and validation data
+set.seed(123)
+val_idx <- sample(1:nrow(features), size = 0.2 * nrow(features))
+dval <- xgb.DMatrix(features[val_idx, ], label = labels[val_idx])#validation data
+dtrain <- xgb.DMatrix(features[-val_idx, ], label = labels[-val_idx])#train data
+watchlist <- list(train = dtrain, val = dval)
+
+#2.set parameters
+params <- list(
+  objective = "multi:softmax",  # multi-calss classification task, and returns class labels directly
+  num_class = 10,              # 10 cell types
+  max_depth = 4,               # maximum depth of each tree
+  eta = 0.1,                   # learning rate
+  subsample = 0.6,            # row sampling rate
+  colsample_bytree = 0.5,      # column sampling rate
+  lambda = 5.0,  # L2 regularization, like ridge regression 
+  alpha = 2,                # L1regularization, like lasso
+  eval_metric = "mlogloss", # multi-class logarithmic loss
+  tree_method = "hist",  # Uses histogram-based algorithm (faster and lower memory)
+  max_bin = 256,          # Number of bins for histogram splitting
+  nthread = parallel::detectCores()  # Uses all CPU cores for parallel processing
+)
+
+#3.try model
+set.seed(123)
+model <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 1000,               # iteration rounds
+  early_stopping_rounds = 50,  # stop iterating if loss doesn't improve in 50 rounds
+  watchlist = watchlist,
+  print_every_n = 10           # print loss every 10 rounds
+)
+
+#4.prediction
+predictions <- predict(model, dtrain) + 1  # predict is from 0,+1 is to returen type1-10
+#f1 scores
+f1 <- confusionMatrix(factor(preds), factor(labels[val_idx]))$byClass[,"F1"]
+f1
+```
+
+```{r XGboost--parameters for log(x+1)}
+##explore turning parameters setting for log transformed data
+#1.prepare data
+logfeatures <- log(features+1)
+# validation data and training data
+set.seed(123)
+val_idx <- sample(1:nrow(logfeatures), size = 0.2 * nrow(logfeatures))
+logdval <- xgb.DMatrix(logfeatures[val_idx, ], label = labels[val_idx])
+logdtrain <- xgb.DMatrix(logfeatures[-val_idx, ], label = labels[-val_idx])
+watchlist <- list(train = logdtrain, val = logdval)
+#2.set parameters
+params <- list(
+  objective = "multi:softmax",  
+  num_class = 10,              
+  max_depth = 3,               
+  eta = 0.05,                  
+  subsample = 0.6,            
+  colsample_bytree = 0.3,      
+  lambda = 6.0,                
+  alpha = 2.5,                
+  eval_metric = "mlogloss",    
+  tree_method = "hist",  
+  max_bin = 256,         
+  nthread = parallel::detectCores()  
+)
+#3.train the model
+set.seed(123)
+model <- xgb.train(
+  params = params,
+  data = logdtrain,
+  nrounds = 1000,               
+  early_stopping_rounds = 30,  # stop if loss does not improve in 30 rounds
+  watchlist = watchlist,
+  print_every_n = 10           
+)
+#4.prediction
+#f1
+preds <- predict(model, logdval)
+f1 <- confusionMatrix(factor(preds), factor(labels[val_idx]))$byClass[,"F1"]
+f1
+```
+
+
+```{r XGboost--log+cv}
+#final model for XGboost with 5-fold cv
+set.seed(123)
+params <- list(
+  objective = "multi:softmax",  
+  num_class = 10,              
+  max_depth = 3,               
+  eta = 0.05,                  
+  subsample = 0.6,            
+  colsample_bytree = 0.3,      
+  lambda = 6.0,                
+  alpha = 2.5,                
+  eval_metric = "mlogloss",    
+  tree_method = "hist",  
+  max_bin = 256,         
+  nthread = parallel::detectCores()  
+)
+folds <- createFolds(labels, k = 5, list = TRUE)
+
+f1_matrix <- matrix(nrow = 5, ncol = 10)
+rownames(f1_matrix) <- paste0("Fold", 1:5)
+colnames(f1_matrix) <- paste0("Class", 1:10)
+
+accu_matrix <- matrix(nrow = 5, ncol = 10)
+rownames(accu_matrix) <- paste0("Fold", 1:5)
+colnames(accu_matrix) <- paste0("Class", 1:10)
+for (i in 1:5) {
+  train_idx <- unlist(folds[-i])
+  val_idx <- folds[[i]]
+  
+  dtrain_fold <- xgb.DMatrix(logfeatures[train_idx, ], label = labels[train_idx])
+  dval_fold <- xgb.DMatrix(logfeatures[val_idx, ], label = labels[val_idx])
+  
+  # train the model
+  model <- xgb.train(
+    params = params,
+    data = dtrain_fold,
+    nrounds = 1000,
+    watchlist = list(val = dval_fold),
+    early_stopping_rounds = 30,
+     print_every_n = 50
+  )
+  
+  # predict class 0-9
+  preds <- factor(predict(model, dval_fold), levels = 0:9)
+  true <- factor(labels[val_idx], levels = 0:9)
+  
+  # F1 scores by class 1-10
+  cm <- confusionMatrix(preds, true)
+  f1_matrix[i, ] <- cm$byClass[1:10,"F1"]  # 明确提取前10类
+  accu_matrix[i, ] <- cm$byClass[1:10,"Recall"]
+}
+rowMeans(f1_matrix)
+rowMeans(accu_matrix)
+```
+
+```{r XGboost--test data prediction}
+####test data prepare
+colnames(filtest)<-gsub("-","_",colnames(filtest))
+logtest<-as.matrix(log(filtest+1))
+testda<- xgb.DMatrix(logtest)
+
+#prediction cell type for test data
+pretest <- predict(model, testda)
+testdataclass<-pretest+1
+
+saveRDS(testdataclass, file = "final_test_data.rds")
+```
+
+
+#####By Ashleigh---random forest
+
+
+```{r}
+set.seed(123)  # Ensures reproducibility
+```
+
+```{r}
+# Load and sanitize
+data <- readRDS("~/Desktop/469final/train.rds")
+finaltest <- readRDS("~/Desktop/469final/test.rds")
+colnames(data) <- gsub("-", "_", colnames(data))
+colnames(finaltest) <- gsub("-", "_", colnames(finaltest))
+```
+
+```{r filter genes and transform}
+# Filter genes with <95% zero expression
+colratio0 <- colMeans(data[, 3:ncol(data)] == 0)
+good_genes <- colratio0 < 0.95
+filtered <- data[, c(1, 2, which(good_genes) + 2)]
+filtest <- finaltest[, c(which(good_genes) + 1)]
+```
+
+
+```{r filter genes and transform}
+# Log-transform
+filtered_log <- log(filtered[, 3:ncol(filtered)] + 1)
+logtest <- log(filtest + 1)
+```
+
+
+```{r filter genes and transform}
+# Train Random Forest on log-transformed data (use all rows)
+set.seed(123)
+rf_log <- randomForest(
+  y = as.factor(filtered$CellType),
+  x = log1p(filtered[, 3:ncol(filtered)])
+)
+log_preds <- rf_log$predicted
+
+# Evaluation
+true_labels <- factor(filtered$CellType, levels = levels(log_preds))
+log_preds <- factor(log_preds, levels = levels(true_labels))
+
+cm <- confusionMatrix(log_preds, true_labels)
+f1_per_class <- 2 * (cm$byClass[, "Precision"] * cm$byClass[, "Recall"]) /
+                  (cm$byClass[, "Precision"] + cm$byClass[, "Recall"])
+avg_f1 <- mean(f1_per_class, na.rm = TRUE)
+```
+
+
+```{r filter genes and transform}
+cat("Log RF Accuracy:", mean(log_preds == true_labels), "\n")
+cat("Average F1 Score:", avg_f1, "\n")
+
+```
+
+```{r}
+test_filtered <- finaltest[, colnames(finaltest) %in% colnames(filtered)[3:ncol(filtered)]]
+test_log <- log(test_filtered + 1)
+final_preds <- predict(rf_log, newdata = test_log)
+```
+
+```{r}
+saveRDS(final_preds, "log_rf_predictions.rds")
+```
+
+
+### Cross validation
+```{r}
+X <- log1p(filtered[, 3:ncol(filtered)])
+y <- factor(filtered$CellType)
+folds <- createFolds(y, k = 5)
+
+f1_scores <- list()
+accuracy_scores <- list()
+
+for (i in 1:5) {
+  set.seed(123 + i)
+  test_idx <- folds[[i]]
+  train_idx <- setdiff(1:length(y), test_idx)
+
+  y_test <- factor(y[test_idx], levels = levels(y))
+
+  rf_model <- randomForest(
+    y = as.factor(filtered$CellType[train_idx]),
+    x = X[train_idx, ]
+  )
+  preds <- factor(predict(rf_model, newdata = X[test_idx, ]), levels = levels(y))
+
+  cm <- confusionMatrix(preds, y_test)
+
+  f1 <- 2 * (cm$byClass[, "Precision"] * cm$byClass[, "Recall"]) /
+         (cm$byClass[, "Precision"] + cm$byClass[, "Recall"])
+  f1_scores[[paste0("Fold", i)]] <- round(f1, 6)
+
+  acc_by_class <- diag(cm$table) / colSums(cm$table)
+  accuracy_scores[[paste0("Fold", i)]] <- round(acc_by_class, 6)
+}
+
+f1_df <- do.call(rbind, f1_scores)
+accuracy_df <- do.call(rbind, accuracy_scores)
+
+colnames(f1_df) <- paste0("Class", 1:ncol(f1_df))
+colnames(accuracy_df) <- paste0("Class", 1:ncol(accuracy_df))
+rownames(f1_df) <- rownames(accuracy_df) <- paste0("Fold", 1:5)
+
+View(f1_df)
+View(accuracy_df)
+```
+
+```{r}
+cv_results <- data.frame()
+for (i in 1:5) {
+  set.seed(123 + i)
+  test_idx <- folds[[i]]
+  train_idx <- setdiff(1:length(y), test_idx)
+
+  y_test <- factor(y[test_idx], levels = levels(y))
+
+  rf_model <- randomForest(
+    y = as.factor(filtered$CellType[train_idx]),
+    x = X[train_idx, ]
+  )
+  preds <- factor(predict(rf_model, newdata = X[test_idx, ]), levels = levels(y))
+
+  df <- data.frame(truth = y_test, prediction = preds)
+
+  acc <- accuracy(df, truth, prediction)[[3]]
+  prec <- precision(df, truth, prediction, estimator = "macro")[[".estimate"]]
+  rec <- recall(df, truth, prediction, estimator = "macro")[[".estimate"]]
+  f1 <- f_meas(df, truth, prediction, estimator = "macro")[[".estimate"]]
+
+  cv_results <- rbind(cv_results, data.frame(
+    Fold = paste0("Fold", i),
+    Accuracy = acc,
+    Precision = prec,
+    Recall = rec,
+    F1 = f1
+  ))
+}
+
+# Print results table
+print(cv_results)
+```
+
+
+
+
+####by Muskaan----SVM
+```{r}
+# Load necessary libraries
+library(caret)
+library(e1071)
+set.seed(123)
+train_data = readRDS("train.rds")
+test_data = readRDS("test.rds")
+```
+
+```{r}
+# Remove columns with more than 95% zeros
+train_gene_data = train_data[, -c(1, 2)]  # Remove first 2 columns 
+colratio0 = colMeans(train_gene_data == 0)  #percentage of zeros per column
+good_genes = colratio0 < 0.95  # Keep genes with less than 95% zeros
+filtered_train = train_data[, c(1, 2, which(good_genes) + 2)]  # filtered data
+
+# Separate gene expression and CellType
+train_expr = filtered_train[, -c(1, 2)]  # Exclude CellType and any identifiers
+y = filtered_train$CellType  # Target variable (CellType)
+
+# PCA on the gene expression data
+pca_result = prcomp(train_expr, center = TRUE, scale. = TRUE)
+
+# number of PCs we want to keep
+num_pcs = 1000  # Number of PCs to keep
+pca_df = as.data.frame(pca_result$x[, 1:num_pcs])  # Reduced PCA data
+pca_df$CellType = as.factor(y)
+```
+
+```{r}
+explained_variance = pca_result$sdev^2 / sum(pca_result$sdev^2)  # Variance explained by each component
+cumulative_variance = cumsum(explained_variance) 
+plot(cumulative_variance, xlab = "Number of Principal Components", ylab = "Cumulative Variance Explained", type = "b")
+num_pcs = which(cumulative_variance >= 0.95)[1]
+cat("Number of PCs to keep for 95% variance:", num_pcs)
+```
+
+
+```{r}
+fold_indices = createFolds(y, k = nfold, returnTrain = TRUE)
+results_svm = data.frame(Accuracy = numeric(nfold), Precision = numeric(nfold), Recall = numeric(nfold), F1 = numeric(nfold))
+
+# 5-Fold Cross-Validation on SVM model
+for (fold in 1:nfold) {
+  
+  # split data into training and testing sets
+  train_index = fold_indices[[fold]]
+  test_index = setdiff(1:nrow(pca_df), train_index)
+  
+  # training and testing data
+  x_train = pca_df[train_index, -ncol(pca_df)]
+  y_train = pca_df$CellType[train_index] 
+  x_test = pca_df[test_index, -ncol(pca_df)]  
+  y_test = pca_df$CellType[test_index]  
+  
+  # train the SVM model
+  train_data = data.frame(CellType = y_train, x_train) 
+  svm_model = svm(CellType ~ ., data = train_data, kernel = "radial")
+  
+  # predictions on the test data
+  test_data = data.frame(CellType = y_test, x_test)
+  preds = predict(svm_model, newdata = test_data)
+  
+  # model performance metrics
+  cm = confusionMatrix(preds, y_test)
+  acc = cm$overall['Accuracy']
+  f1 = mean(cm$byClass[, "F1"], na.rm = TRUE)
+  prec = mean(cm$byClass[, "Precision"], na.rm = TRUE)
+  recall = mean(cm$byClass[, "Recall"], na.rm = TRUE)
+  
+  # Store results for this fold
+  results_svm[fold, ] = c(acc, prec, recall, f1)
+}
+```
+
+```{r}
+library(tidyverse)
+
+# Convert results_svm to long format
+results_long = results_svm2 %>%
+  mutate(Fold = 1:n()) %>%
+  pivot_longer(cols = -Fold, names_to = "Metric", values_to = "Value")
+
+# Create boxplot
+ggplot(results_long, aes(x = Metric, y = Value, fill = Metric)) +
+  geom_boxplot(alpha = 0.7) +
+  labs(title = "SVM Performance Metrics by Fold",
+       x = "Metric",
+       y = "Value") +
+  theme_minimal()
+```
